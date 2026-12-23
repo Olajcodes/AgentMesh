@@ -5,18 +5,29 @@ export async function GET(
   context: { params: Promise<{ taskId: string }> }
 ) {
   const { taskId } = await context.params;
-
-  const upstream = await fetch(`${BACKEND_URL}/stream/${taskId}`, {
-    headers: { Accept: "text/event-stream" },
-    signal: request.signal,
-  });
+  let upstream: Response;
+  try {
+    const cookie = request.headers.get("cookie");
+    upstream = await fetch(`${BACKEND_URL}/stream/${encodeURIComponent(taskId)}`, {
+      headers: {
+        Accept: "text/event-stream",
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      signal: request.signal,
+    });
+  } catch {
+    return Response.json(
+      { error: "The AgentMesh backend is unavailable." },
+      { status: 503 }
+    );
+  }
 
   return new Response(upstream.body, {
+    status: upstream.status,
     headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-      "Access-Control-Allow-Origin": "*",
+      "Content-Type": upstream.headers.get("content-type") ?? "text/event-stream",
+      "Cache-Control": upstream.headers.get("cache-control") ?? "no-cache",
+      ...(upstream.status < 400 ? { Connection: "keep-alive" } : {}),
     },
   });
 }

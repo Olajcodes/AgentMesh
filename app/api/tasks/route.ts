@@ -1,12 +1,16 @@
 import { NextResponse } from "next/server";
 import { BACKEND_URL } from "@/lib/backend";
 
-async function proxyTasks(init: RequestInit) {
+async function proxyTasks(request: Request, init: RequestInit) {
+  const headers = new Headers(init.headers);
+  const cookie = request.headers.get("cookie");
+  if (cookie) headers.set("Cookie", cookie);
+
   let upstream: Response;
   try {
-    upstream = await fetch(`${BACKEND_URL}/tasks`, init);
-  } catch (error) {
-    console.error("[tasks] Could not reach backend", error);
+    upstream = await fetch(`${BACKEND_URL}/tasks`, { ...init, headers });
+  } catch {
+    console.error("[tasks] Could not reach backend");
     return NextResponse.json(
       { error: "The AgentMesh backend is unavailable. For local development, run pnpm server:dev." },
       { status: 503 }
@@ -29,7 +33,10 @@ async function proxyTasks(init: RequestInit) {
 
   try {
     const data = await upstream.json();
-    return NextResponse.json(data, { status: upstream.status });
+    const response = NextResponse.json(data, { status: upstream.status });
+    const setCookie = upstream.headers.get("set-cookie");
+    if (setCookie) response.headers.set("set-cookie", setCookie);
+    return response;
   } catch {
     console.error("[tasks] Invalid response from backend", {
       status: upstream.status,
@@ -48,13 +55,13 @@ async function proxyTasks(init: RequestInit) {
   }
 }
 
-export async function GET() {
-  return proxyTasks({ cache: "no-store" });
+export async function GET(request: Request) {
+  return proxyTasks(request, { cache: "no-store" });
 }
 
 export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
-  return proxyTasks({
+  return proxyTasks(request, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

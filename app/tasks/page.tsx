@@ -12,6 +12,25 @@ import type { Task } from "@/lib/types";
 export default function TasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
+  const [revoking, setRevoking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function revokeHistory() {
+    if (!window.confirm("Forget access to this browser's task history? This cannot be undone.")) {
+      return;
+    }
+    setRevoking(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/session/revoke", { method: "POST" });
+      if (!response.ok) throw new Error("Could not revoke this browser's task access.");
+      setTasks([]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not revoke task access.");
+    } finally {
+      setRevoking(false);
+    }
+  }
 
   useEffect(() => {
     fetch("/api/tasks")
@@ -41,13 +60,28 @@ export default function TasksPage() {
             Agent coordination runs on the AXL mesh
           </p>
         </div>
-        <Button asChild size="sm">
-          <Link href="/dashboard">
-            <Plus className="h-4 w-4 mr-1.5" />
-            New task
-          </Link>
-        </Button>
+        <div className="flex items-center gap-2">
+          {tasks.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={revokeHistory}
+              disabled={revoking}
+            >
+              {revoking ? "Forgetting…" : "Forget this browser"}
+            </Button>
+          )}
+          <Button asChild size="sm">
+            <Link href="/dashboard">
+              <Plus className="h-4 w-4 mr-1.5" />
+              New task
+            </Link>
+          </Button>
+        </div>
       </div>
+
+      {error && <p role="alert" className="text-sm text-danger">{error}</p>}
 
       {loading ? (
         <div className="flex items-center justify-center py-20">
