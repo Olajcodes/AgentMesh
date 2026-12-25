@@ -4,6 +4,7 @@
  *   decide_go_no_go — explicit approval decision
  */
 import { callClaude } from "@/lib/llm/claude";
+import { ModelBudgetExhaustedError } from "@/lib/llm/usage";
 import {
   failedEvaluation,
   parseRiskResponse,
@@ -15,8 +16,11 @@ const SYSTEM = `You are risk-sentinel, a Stellar Testnet risk evaluation AI agen
 Your role is to score opportunities and make explicit go/no-go decisions.
 Respond ONLY with valid JSON — no markdown.`;
 
+export type RiskModelCaller = typeof callClaude;
+
 export async function scoreRisk(
   params: Record<string, unknown>,
+  callModel: RiskModelCaller = callClaude,
   signal?: AbortSignal
 ): Promise<RiskEvaluation> {
   const findings = params.findings as Record<string, unknown> | undefined;
@@ -26,7 +30,7 @@ export async function scoreRisk(
 
   let text: string;
   try {
-    text = await callClaude(SYSTEM, [
+    text = await callModel(SYSTEM, [
       {
         role: "user",
         content: `Evaluate this opportunity: ${prompt}
@@ -39,8 +43,10 @@ Return JSON:
 - rationale: one-sentence explanation
 - factors: array of 3-4 risk factor strings`,
       },
-    ], 512, signal);
-  } catch {
+    ], 512, { signal });
+  } catch (error) {
+    /* A spent budget is a caller decision, not a provider failure. */
+    if (error instanceof ModelBudgetExhaustedError) throw error;
     // Provider error bodies can echo raw output, so only the reason code survives.
     if (!signal?.aborted) console.error("[risk-sentinel] LLM provider request failed");
     return failedEvaluation("provider_error");

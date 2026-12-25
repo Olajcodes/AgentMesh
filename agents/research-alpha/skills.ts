@@ -47,7 +47,7 @@ Return JSON with these fields:
       },
     ],
     512,
-    signal
+    { signal }
   );
 
   return parseTokenResearchOutput(text);
