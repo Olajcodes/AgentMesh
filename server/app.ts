@@ -1,21 +1,24 @@
 import { randomBytes } from "node:crypto";
 import express, { type Request, type Response } from "express";
 import { nanoid } from "nanoid";
-import type { Agent } from "@/lib/types";
-import type {
-  CoordinationEvent,
-  ExecutionResult,
-  Task,
-  TaskCreateInput,
-} from "@/lib/types";
-import { TaskCreateInputSchema } from "@/lib/types";
-import type { SettlementResult, SettlementRequest } from "@/lib/stellar/client";
+import type { Agent, CoordinationEvent, Task } from "@/lib/types";
+import type { SettlementRequest, SettlementResult } from "@/lib/stellar/client";
+import { admitSettlement, readSettlementPause } from "@/lib/stellar/settlement-pause";
+import { applyEvent } from "@/lib/tasks/projection";
+import { SseHub } from "@/lib/events/sse-hub";
+import { eventsToReplay } from "@/lib/events/stream";
+import { sseData } from "@/lib/events/sse";
+import { selectAgentForSkill, type SkillSelectionRejection } from "@/lib/skills/dispatch";
+import { describeRiskOutcome, readRiskEvaluation, RISK_THRESHOLD, settleIfApproved } from "@/lib/risk/policy";
+import { createStageTracker } from "@/lib/tracing/trace";
+import { createTaskHandler, type TaskRecord } from "./create-task";
+import { createReadinessHandler } from "./readiness-route";
+import { TaskScheduler } from "./scheduler";
 
-type TaskRecord = {
-  task: Task;
-  events: CoordinationEvent[];
-  execution: ExecutionResult | null;
+type ManagedRecord = TaskRecord & {
   ownerSessionId: string;
+  submissionState?: "not_started" | "submission_started" | "confirmed";
+  submissionTxHash?: string;
 };
 
 type PipelineProviders = {
@@ -37,6 +40,11 @@ export type AppAdapters = {
   settle: (input: SettlementRequest) => Promise<SettlementResult>;
 };
 
+export type AppLifecycle = {
+  closeStreams: () => void;
+  activeWork: () => Set<Promise<void>>;
+};
+
 type AppOptions = {
   providers: PipelineProviders;
   settle: AppAdapters["settle"];
@@ -45,25 +53,42 @@ type AppOptions = {
   sessionCookieSecure?: boolean;
   webOrigin?: string;
   pingIntervalMs?: number;
+  queueLimit?: number;
+  maxActiveTasks?: number;
+  maxWaitingTasks?: number;
   now?: () => Date;
+  isShuttingDown?: () => boolean;
 };
 
-type BrowserSession = { expiresAt: number };
+type BrowserSession = { expiresAt: number; timer?: NodeJS.Timeout };
 
 const SESSION_COOKIE = "agentmesh_session";
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const ORCHESTRATOR = "orchestrator";
 const EXECUTOR = "execution-node";
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export function createApp(options: AppOptions) {
   const app = express();
-  const store = new Map<string, TaskRecord>();
+  const store = new Map<string, ManagedRecord>();
   const sessions = new Map<string, BrowserSession>();
-  const sseClients = new Map<string, Set<(data: string) => void>>();
+  const sessionStreamClosers = new Map<string, Set<() => void>>();
+  const scheduler = new TaskScheduler({
+    maxActive: options.maxActiveTasks ?? Number(process.env.MAX_ACTIVE_TASKS ?? 2),
+    maxWaiting: options.maxWaitingTasks ?? Number(process.env.MAX_WAITING_TASKS ?? 2),
+  });
+  const activePipelines = new Set<Promise<void>>();
+  const openStreams = new Set<Response>();
+  const streams = new SseHub({
+    queueLimit: options.queueLimit,
+    pingIntervalMs: options.pingIntervalMs,
+  });
+  const trackStage = createStageTracker();
   const now = options.now ?? (() => new Date());
   const sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const cookieSecure = options.sessionCookieSecure ?? process.env.NODE_ENV === "production";
   const webOrigin = options.webOrigin ?? process.env.WEB_ORIGIN ?? "http://localhost:3000";
+  const shuttingDown = () => options.isShuttingDown?.() ?? false;
 
   app.use(express.json());
   app.use((req, res, next) => {
@@ -72,7 +97,7 @@ export function createApp(options: AppOptions) {
       res.header("Access-Control-Allow-Origin", origin);
       res.header("Access-Control-Allow-Credentials", "true");
       res.header("Vary", "Origin");
-      res.header("Access-Control-Allow-Headers", "Content-Type");
+      res.header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID");
       res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     }
     if (origin && req.method === "POST" && origin !== webOrigin) {
@@ -91,15 +116,54 @@ export function createApp(options: AppOptions) {
     return value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
   }
 
+  function closeSessionStreams(sessionId: string): void {
+    const closers = sessionStreamClosers.get(sessionId);
+    if (!closers) return;
+    sessionStreamClosers.delete(sessionId);
+    for (const close of closers) close();
+  }
+
+  function endSession(sessionId: string): void {
+    const session = sessions.get(sessionId);
+    if (session?.timer) clearTimeout(session.timer);
+    sessions.delete(sessionId);
+    closeSessionStreams(sessionId);
+  }
+
+  function scheduleExpiry(sessionId: string): void {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    if (session.timer) clearTimeout(session.timer);
+    const delay = Math.max(0, session.expiresAt - now().getTime());
+    session.timer = setTimeout(() => {
+      const current = sessions.get(sessionId);
+      if (!current) return;
+      if (current.expiresAt <= now().getTime()) endSession(sessionId);
+      else scheduleExpiry(sessionId);
+    }, Math.min(delay, MAX_TIMEOUT_MS));
+    session.timer.unref?.();
+  }
+
   function validSession(req: Request): string | undefined {
     const id = cookieValue(req);
     if (!id) return undefined;
     const session = sessions.get(id);
-    if (!session || session.expiresAt <= now().getTime()) {
-      sessions.delete(id);
+    if (!session) return undefined;
+    if (session.expiresAt <= now().getTime()) {
+      endSession(id);
       return undefined;
     }
     return id;
+  }
+
+  function ensureSession(req: Request, res: Response): string {
+    let sessionId = validSession(req);
+    if (sessionId) return sessionId;
+    sessionId = randomBytes(32).toString("base64url");
+    sessions.set(sessionId, { expiresAt: now().getTime() + sessionTtlMs });
+    scheduleExpiry(sessionId);
+    setSessionCookie(res, sessionId);
+    return sessionId;
   }
 
   function setSessionCookie(res: Response, id: string): void {
@@ -118,7 +182,7 @@ export function createApp(options: AppOptions) {
     );
   }
 
-  function ownedRecord(req: Request, taskId: string): TaskRecord | undefined {
+  function ownedRecord(req: Request, taskId: string): ManagedRecord | undefined {
     const sessionId = validSession(req);
     const record = store.get(taskId);
     return sessionId && record?.ownerSessionId === sessionId ? record : undefined;
@@ -127,36 +191,38 @@ export function createApp(options: AppOptions) {
   function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
     const full: CoordinationEvent = {
       ...event,
+      trace: trackStage(event),
       id: nanoid(),
       timestamp: now().toISOString(),
     };
     const record = store.get(full.taskId);
     if (record) {
-      record.events.push(full);
-      record.task.updatedAt = full.timestamp;
-      updateStatus(record.task, full);
-      if (full.type === "execution.confirmed" && full.data) {
-        const data = full.data;
-        record.execution = {
-          taskId: full.taskId,
-          operationId: String(data.operationId ?? ""),
-          txHash: data.txHash as string | undefined,
-          ledger: data.ledger as number | undefined,
-          feeCharged: data.feeCharged as string | undefined,
-          status: "succeeded",
-          logs: (data.logs as string[]) ?? [],
-          chain: "stellar-testnet",
-          startedAt: full.timestamp,
-          completedAt: full.timestamp,
-        };
-      }
+      const next = applyEvent(record, full);
+      if (next === record) return;
+      // Keep the original task reference held by the idempotency reservation.
+      Object.assign(record.task, next.task);
+      if (!next.task.failureReason) delete record.task.failureReason;
+      record.events = next.events;
+      record.execution = next.execution;
     }
-    sseClients.get(full.taskId)?.forEach((send) => send(JSON.stringify(full)));
+    streams.publish(full.taskId, sseData(full));
   }
 
+  // Liveness only: never add dependency checks here. Dependencies belong in /ready.
   app.get("/health", (_req, res) =>
-    res.json({ ok: true, network: "stellar-testnet", event: "Stellar Meridian 2026" })
+    res.json({
+      ok: true,
+      network: "stellar-testnet",
+      event: "Stellar Meridian 2026",
+      streams: streams.stats(),
+    })
   );
+
+  app.get("/settlement/pause", (_req, res) => {
+    res.json(readSettlementPause());
+  });
+
+  app.get("/ready", createReadinessHandler());
 
   app.get("/tasks", (req, res) => {
     const sessionId = validSession(req);
@@ -166,7 +232,7 @@ export function createApp(options: AppOptions) {
           .map((record) => record.task)
           .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
       : [];
-    res.json({ tasks });
+    res.json({ tasks, queue: { active: scheduler.active, waiting: scheduler.waiting } });
   });
 
   app.get("/tasks/:id", (req, res) => {
@@ -188,95 +254,108 @@ export function createApp(options: AppOptions) {
 
   app.post("/session/revoke", (req, res) => {
     const sessionId = validSession(req);
-    if (sessionId) sessions.delete(sessionId);
+    if (sessionId) endSession(sessionId);
     clearSessionCookie(res);
     return res.status(204).end();
   });
 
-  app.post("/tasks", (req, res) => {
-    const parsed = TaskCreateInputSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ error: "invalid_input", issues: parsed.error.issues });
-    }
-
-    if (
-      options.requireProviderCredentials !== false &&
-      !process.env.GROQ_API_KEY?.trim() &&
-      !process.env.ANTHROPIC_API_KEY?.trim()
-    ) {
-      return res.status(503).json({
-        error: "Set GROQ_API_KEY or ANTHROPIC_API_KEY on the AgentMesh backend and restart it.",
-      });
-    }
-
-    let sessionId = validSession(req);
-    if (!sessionId) {
-      sessionId = randomBytes(32).toString("base64url");
-      sessions.set(sessionId, { expiresAt: now().getTime() + sessionTtlMs });
-      setSessionCookie(res, sessionId);
-    }
-
-    const input: TaskCreateInput = parsed.data;
-    const id = nanoid(8);
-    const createdAt = now().toISOString();
-    const task: Task = {
-      id,
-      title: input.title,
-      prompt: input.prompt,
-      category: input.category,
-      status: "submitted",
-      createdAt,
-      updatedAt: createdAt,
-      participants: [],
-    };
-    store.set(id, {
-      task,
-      ownerSessionId: sessionId,
-      events: [
-        {
-          id: `${id}-init`,
-          taskId: id,
-          type: "task.submitted",
-          timestamp: createdAt,
-          layer: "system",
-          payloadPreview: `New ${input.category} task accepted`,
-        },
-      ],
-      execution: null,
-    });
-    res.status(201).json({ task });
-    void runPipeline(id, task).catch(() => {
-      emit({
-        taskId: id,
-        type: "execution.failed",
-        fromAgent: ORCHESTRATOR,
-        layer: "system",
-        payloadPreview: "Agent discovery or evaluation failed.",
-      });
-    });
-  });
+  app.post(
+    "/tasks",
+    (_req, res, next) => {
+      if (shuttingDown()) {
+        res.status(503).json({ error: "shutting_down" });
+        return;
+      }
+      next();
+    },
+    createTaskHandler({
+      canAccept: () => scheduler.canAccept(),
+      store,
+      isConfigured: () =>
+        options.requireProviderCredentials === false ||
+        Boolean(process.env.GROQ_API_KEY?.trim() || process.env.ANTHROPIC_API_KEY?.trim()),
+      ownerKey: (req) => validSession(req),
+      ownerFor: (req, res) => ensureSession(req, res),
+      launch: (task) => {
+        const record = store.get(task.id);
+        if (record) record.submissionState = "not_started";
+        startPipeline(task.id, task);
+      },
+    })
+  );
 
   app.get("/stream/:taskId", (req, res) => {
+    if (shuttingDown()) {
+      res.status(503).end();
+      return;
+    }
     const { taskId } = req.params;
-    if (!ownedRecord(req, taskId)) return res.status(404).json({ error: "not_found" });
+    const record = ownedRecord(req, taskId);
+    if (!record) return res.status(404).json({ error: "not_found" });
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
-    for (const event of store.get(taskId)?.events ?? []) {
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
-    }
-    const send = (data: string) => res.write(`data: ${data}\n\n`);
-    if (!sseClients.has(taskId)) sseClients.set(taskId, new Set());
-    sseClients.get(taskId)?.add(send);
-    const ping = setInterval(() => res.write(": ping\n\n"), options.pingIntervalMs ?? 15_000);
-    res.on("close", () => {
-      clearInterval(ping);
-      const clients = sseClients.get(taskId);
-      clients?.delete(send);
-      if (clients?.size === 0) sseClients.delete(taskId);
+    const replay = eventsToReplay(record.events, req.get("Last-Event-ID")).events.map(sseData);
+    openStreams.add(res);
+
+    let unsubscribe: () => void = () => {};
+    const close = () => {
+      if (res.writableEnded) return;
+      unsubscribe();
+      res.end();
+    };
+    unsubscribe = streams.subscribe(taskId, res, replay);
+    const sessionId = record.ownerSessionId;
+    if (!sessionStreamClosers.has(sessionId)) sessionStreamClosers.set(sessionId, new Set());
+    sessionStreamClosers.get(sessionId)?.add(close);
+    res.once("close", () => {
+      openStreams.delete(res);
+      const closers = sessionStreamClosers.get(sessionId);
+      closers?.delete(close);
+      if (closers?.size === 0) sessionStreamClosers.delete(sessionId);
     });
   });
+
+  function closeStreams(): void {
+    for (const closers of [...sessionStreamClosers.values()]) {
+      for (const close of [...closers]) close();
+    }
+    sessionStreamClosers.clear();
+    for (const response of openStreams) {
+      if (!response.writableEnded) response.end();
+    }
+    openStreams.clear();
+  }
+
+  function startPipeline(taskId: string, task: Task): void {
+    task.runState = "queued";
+    const pipeline = scheduler
+      .schedule(taskId, async () => {
+        if (shuttingDown()) throw new Error("Service is stopping");
+        task.runState = "running";
+        await runPipeline(taskId, task);
+      })
+      .then(() => {
+        task.runState = "completed";
+      })
+      .catch((error) => {
+        task.runState = "completed";
+        console.error("[pipeline]", error);
+        emit({
+          taskId,
+          type: "execution.failed",
+          fromAgent: ORCHESTRATOR,
+          layer: "system",
+          payloadPreview: "Agent discovery or evaluation failed. Check the backend logs.",
+        });
+      });
+    activePipelines.add(pipeline);
+    void pipeline.then(
+      () => activePipelines.delete(pipeline),
+      () => activePipelines.delete(pipeline)
+    );
+  }
 
   async function runPipeline(taskId: string, task: Task): Promise<void> {
     emit({
@@ -288,19 +367,40 @@ export function createApp(options: AppOptions) {
     });
 
     const agents = await options.providers.discoverAgents();
-    const researcher = agents.find((agent) => agent.role === "researcher");
-    const evaluator = agents.find((agent) => agent.role === "evaluator");
-    const executor = agents.find((agent) => agent.role === "executor");
-    if (!researcher || !evaluator || !executor) {
+    const researcherSelection = selectAgentForSkill(agents, "analyze_token");
+    const evaluatorSelection = selectAgentForSkill(agents, "score_risk");
+    const executorSelection = selectAgentForSkill(agents, "execute_intent");
+    if (!researcherSelection.ok || !evaluatorSelection.ok || !executorSelection.ok) {
+      const failures: SkillSelectionRejection[] = [
+        researcherSelection,
+        evaluatorSelection,
+        executorSelection,
+      ].filter((selection): selection is SkillSelectionRejection => !selection.ok);
+      const missingCapabilities = [
+        ...new Set(failures.flatMap((failure) => failure.missingCapabilities)),
+      ];
       emit({
         taskId,
         type: "execution.failed",
         fromAgent: ORCHESTRATOR,
         layer: "stellar",
-        payloadPreview: "Stellar registry is missing a required agent role",
+        payloadPreview: `Missing required capabilities: ${missingCapabilities.join(", ") || "none"}`,
+        data: {
+          reason: failures[0].reason,
+          missingCapabilities,
+          failures: failures.map((failure) => ({
+            skill: failure.skill,
+            reason: failure.reason,
+            missingCapabilities: failure.missingCapabilities,
+            diagnostics: failure.diagnostics,
+          })),
+        },
       });
       return;
     }
+    const researcher = researcherSelection.agent;
+    const evaluator = evaluatorSelection.agent;
+    const executor = executorSelection.agent;
 
     emit({
       taskId,
@@ -311,11 +411,29 @@ export function createApp(options: AppOptions) {
       layer: "gensyn",
       payloadPreview: `Invoking analyze_token on ${researcher.name}`,
     });
-    const research = (await options.providers.analyzeToken({
-      task_id: taskId,
-      prompt: task.prompt,
-      category: task.category,
-    })) as Record<string, unknown>;
+    let research: Record<string, unknown>;
+    try {
+      research = {
+        ...((await options.providers.analyzeToken({
+          task_id: taskId,
+          prompt: task.prompt,
+          category: task.category,
+        })) as Record<string, unknown>),
+      };
+    } catch {
+      /* Missing/unusable evidence: surface the actionable failure and stop
+         before risk scoring or execution — no placeholder findings. */
+      emit({
+        taskId,
+        type: "execution.failed",
+        fromAgent: researcher.name,
+        skill: "analyze_token",
+        layer: "gensyn",
+        payloadPreview: "Research failed: missing or invalid research evidence",
+        data: { error: "invalid_research_evidence" },
+      });
+      return;
+    }
     emit({
       taskId,
       type: "skill.responded",
@@ -335,38 +453,78 @@ export function createApp(options: AppOptions) {
       layer: "gensyn",
       payloadPreview: "Forwarding findings for risk scoring",
     });
-    const risk = (await options.providers.scoreRisk({
+    const risk = await options.providers.scoreRisk({
       task_id: taskId,
       findings: research,
-      threshold: 6,
-    })) as Record<string, unknown>;
+      threshold: RISK_THRESHOLD,
+    });
+    const evaluation = readRiskEvaluation(risk);
     emit({
       taskId,
       type: "skill.responded",
       fromAgent: evaluator.name,
       skill: "score_risk",
       layer: "gensyn",
-      payloadPreview: `Risk score ${risk.risk_score ?? "?"}/10 — ${risk.decision ?? "?"}`,
-      data: risk,
+      payloadPreview: describeRiskOutcome(evaluation),
+      data: risk as Record<string, unknown>,
     });
 
-    if (risk.decision !== "approved") {
-      emit({
-        taskId,
-        type: "task.completed",
-        fromAgent: evaluator.name,
-        layer: "system",
-        payloadPreview: "Task completed without settlement: risk policy rejected it",
-      });
-      return;
-    }
+    await settleIfApproved(risk, {
+      blocked: (blocked) =>
+        emit({
+          taskId,
+          // A failed evaluation leaves the task failed; a valid "no" completes it.
+          type: blocked.status === "failed" ? "execution.failed" : "task.completed",
+          fromAgent: evaluator.name,
+          layer: "system",
+          payloadPreview:
+            blocked.status === "failed"
+              ? describeRiskOutcome(blocked)
+              : `Task completed without settlement. ${describeRiskOutcome(blocked)}`,
+        }),
+      settle: (approved) => {
+        const admission = admitSettlement(task.category);
+        if (!admission.allowed) {
+          if (admission.kind === "read-only") {
+            emit({
+              taskId,
+              type: "task.completed",
+              layer: "system",
+              payloadPreview: "Read-only task completed without settlement",
+            });
+          } else {
+            emit({
+              taskId,
+              type: "execution.failed",
+              layer: "stellar",
+              payloadPreview: "Settlement paused before signing",
+              data: { reason: admission.state.reason },
+            });
+          }
+          return;
+        }
+        return settle(
+          taskId,
+          approved.risk_score,
+          [researcher.name, evaluator.name, executor.name],
+          evaluator.name
+        );
+      },
+    });
+  }
 
+  async function settle(
+    taskId: string,
+    riskScore: number,
+    participants: string[],
+    evaluatorName: string
+  ): Promise<void> {
     emit({
       taskId,
       type: "stellar.authorized",
       fromAgent: EXECUTOR,
       layer: "stellar",
-      payloadPreview: `Stellar registry confirms ${evaluator.name} is an evaluator`,
+      payloadPreview: `Stellar registry confirms ${evaluatorName} is an evaluator`,
     });
     emit({
       taskId,
@@ -377,15 +535,36 @@ export function createApp(options: AppOptions) {
     });
 
     try {
+      if (shuttingDown()) {
+        emit({
+          taskId,
+          type: "execution.failed",
+          fromAgent: EXECUTOR,
+          layer: "stellar",
+          payloadPreview: "Shutdown requested before Stellar Testnet submission started",
+        });
+        return;
+      }
       const result = await options.settle({
         taskId,
         destination: process.env.STELLAR_EXECUTION_DESTINATION ?? "",
         amountXlm: process.env.STELLAR_EXECUTION_AMOUNT_XLM ?? "0.0000001",
-        participants: [researcher.name, evaluator.name, executor.name],
-        riskScore: typeof risk.risk_score === "number" ? risk.risk_score : undefined,
+        participants,
+        riskScore,
         riskDecision: "approved",
         outcome: "Agent risk policy approved Stellar Testnet settlement",
+        shouldSubmit: () => !shuttingDown(),
+        onSubmissionStarted: (txHash) => {
+          const record = store.get(taskId);
+          if (!record) return;
+          record.submissionState = "submission_started";
+          record.submissionTxHash = txHash;
+          record.task.executionTxHash = txHash;
+        },
       });
+      const record = store.get(taskId);
+      if (record) record.submissionState = "confirmed";
+      if (record) record.submissionTxHash = result.txHash;
       emit({
         taskId,
         type: "execution.confirmed",
@@ -397,6 +576,12 @@ export function createApp(options: AppOptions) {
           txHash: result.txHash,
           ledger: result.ledger,
           feeCharged: result.feeCharged,
+          auditArtifact: result.auditArtifact,
+          auditKey: result.auditKey,
+          sourceAccount: result.sourceAccount,
+          destinationAccount: result.destinationAccount,
+          amountXlm: result.amountXlm,
+          participants,
           logs: [
             `payment ${result.amountXlm} XLM`,
             `audit key ${result.auditKey}`,
@@ -434,53 +619,10 @@ export function createApp(options: AppOptions) {
     }
   }
 
+  app.locals.lifecycle = {
+    closeStreams,
+    activeWork: () => activePipelines,
+  } satisfies AppLifecycle;
+
   return app;
-}
-
-function updateStatus(task: Task, event: CoordinationEvent): void {
-  switch (event.type) {
-    case "task.submitted":
-      task.status = "submitted";
-      break;
-    case "discovery.completed":
-      if (task.status === "submitted") task.status = "discovering";
-      break;
-    case "skill.invoked":
-      if (task.status === "submitted" || task.status === "discovering") {
-        task.status = "coordinating";
-      }
-      break;
-    case "skill.responded":
-      if (event.skill === "score_risk" && event.data) {
-        task.riskScore = event.data.risk_score as number | undefined;
-        task.riskDecision =
-          event.data.decision === "approved" || event.data.decision === "rejected"
-            ? event.data.decision
-            : undefined;
-        if (event.data.rationale) task.finalSummary = String(event.data.rationale);
-      }
-      break;
-    case "execution.requested":
-      task.status = "execution-pending";
-      break;
-    case "execution.confirmed":
-      task.status = "execution-complete";
-      task.executionTxHash = event.data?.txHash as string | undefined;
-      task.executionLedger = event.data?.ledger as number | undefined;
-      break;
-    case "audit.recorded":
-      task.auditKey = (event.data?.auditKey as string | undefined) ??
-        event.payloadPreview?.split(" ")[0];
-      break;
-    case "execution.failed":
-      task.status = "failed";
-      break;
-    case "task.completed":
-      task.status = "execution-complete";
-      break;
-  }
-
-  if (event.fromAgent && !task.participants.includes(event.fromAgent)) {
-    task.participants.push(event.fromAgent);
-  }
 }

@@ -47,3 +47,6 @@ next-env.d.ts
 /axl/keys/
 /axl/logs/
 .tasks.json
+
+# Local operator pause state
+/.agentmesh/

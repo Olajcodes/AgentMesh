@@ -12,7 +12,12 @@ const agents: Agent[] = (["researcher", "evaluator", "executor"] as const).map(
     stellarAccount: `G${"A".repeat(55)}`,
     description: role,
     role,
-    capabilities: ["analysis"],
+    capabilities:
+      role === "researcher"
+        ? ["research", "analysis"]
+        : role === "evaluator"
+          ? ["risk", "analysis"]
+          : ["execution", "analysis"],
     skills: [role],
     axlPeerId: role,
     axlEndpoint: "http://127.0.0.1:8000",
@@ -27,6 +32,13 @@ const receipt: SettlementResult = {
   txHash: "fixture-transaction-hash",
   ledger: 123,
   feeCharged: "100",
+  auditArtifact: {
+    version: 1,
+    algorithm: "sha256",
+    encoding: "base64",
+    payload: "eyJmaXh0dXJlIjp0cnVlfQ==",
+    digest: "a".repeat(64),
+  },
   auditKey: "audit.fixture",
   sourceAccount: "fixture-source",
   destinationAccount: "fixture-destination",
@@ -115,7 +127,13 @@ test("the HTTP lifecycle streams approval and returns its deterministic receipt"
     providers: {
       discoverAgents: async () => agents,
       analyzeToken: async () => ({ sentiment: "neutral" }),
-      scoreRisk: async () => ({ risk_score: 8, decision: "approved", rationale: "Approved fixture" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
     },
     settle: async () => {
       settlements++;
@@ -175,7 +193,13 @@ test("risk rejection completes without calling settlement or returning a receipt
     providers: {
       discoverAgents: async () => agents,
       analyzeToken: async () => ({ sentiment: "negative" }),
-      scoreRisk: async () => ({ risk_score: 2, decision: "rejected", rationale: "Rejected fixture" }),
+      scoreRisk: async () => ({
+        risk_score: 2,
+        decision: "rejected",
+        rationale: "Rejected fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
     },
     settle: async () => {
       settlements++;
@@ -214,7 +238,13 @@ test("provider and settlement failures expose no adapter error details", async (
       analyzeToken: async () => {
         throw new Error(secretError);
       },
-      scoreRisk: async () => ({ risk_score: 8, decision: "approved" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
     },
     settle: async () => receipt,
   });
@@ -235,7 +265,13 @@ test("provider and settlement failures expose no adapter error details", async (
     providers: {
       discoverAgents: async () => agents,
       analyzeToken: async () => ({ sentiment: "neutral" }),
-      scoreRisk: async () => ({ risk_score: 8, decision: "approved" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
     },
     settle: async () => {
       throw new Error(secretError);
@@ -263,7 +299,13 @@ test("task ownership isolates list, detail, stream and receipt; expiry and revoc
     providers: {
       discoverAgents: async () => agents,
       analyzeToken: async () => ({ sentiment: "neutral" }),
-      scoreRisk: async () => ({ risk_score: 8, decision: "approved" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
     },
     settle: async () => receipt,
   });
@@ -335,6 +377,110 @@ test("task ownership isolates list, detail, stream and receipt; expiry and revoc
   );
   assert.deepEqual(
     await fetch(`${baseUrl}/tasks`, { headers: { Cookie: ownerA.cookie } }).then((r) => r.json()),
-    { tasks: [] }
+    { tasks: [], queue: { active: 0, waiting: 0 } }
   );
+});
+
+async function openTaskStream(baseUrl: string, taskId: string, cookie: string) {
+  const response = await fetch(`${baseUrl}/stream/${taskId}`, {
+    headers: { Cookie: cookie },
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  assert.match(decoder.decode(first.value, { stream: true }), /task\.submitted/);
+  return reader;
+}
+
+async function expectStreamClosed(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  const deadline = Date.now() + 2000;
+  let closed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    while (Date.now() < deadline) {
+      const result = await Promise.race([
+        reader.read().then((chunk) => (chunk.done ? "done" : "data")),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), Math.max(1, deadline - Date.now()));
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (result === "done") {
+        closed = true;
+        break;
+      }
+      if (result === "timeout") break;
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    await reader.cancel().catch(() => undefined);
+  }
+  assert.equal(closed, true, "open event stream must close");
+}
+
+test("revoking a session closes its open event stream", async (t) => {
+  const app = createApp({
+    requireProviderCredentials: false,
+    providers: {
+      discoverAgents: async () => agents,
+      analyzeToken: async () => ({ sentiment: "neutral" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
+    },
+    settle: async () => receipt,
+    pingIntervalMs: 100,
+  });
+  const { baseUrl } = await startServer(t, app);
+  const created = await fetch(`${baseUrl}/tasks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(validInput("Stream revoke fixture")),
+  });
+  const cookie = created.headers.get("set-cookie")!.split(";")[0];
+  const { task } = await created.json();
+  const reader = await openTaskStream(baseUrl, task.id, cookie);
+
+  const revoke = await fetch(`${baseUrl}/session/revoke`, {
+    method: "POST",
+    headers: { Cookie: `${cookie}; unrelated=keep-me` },
+  });
+  assert.equal(revoke.status, 204);
+  await expectStreamClosed(reader);
+});
+
+test("session expiry closes its open event stream", async (t) => {
+  const app = createApp({
+    requireProviderCredentials: false,
+    sessionTtlMs: 150,
+    providers: {
+      discoverAgents: async () => agents,
+      analyzeToken: async () => ({ sentiment: "neutral" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
+    },
+    settle: async () => receipt,
+    pingIntervalMs: 100,
+  });
+  const { baseUrl } = await startServer(t, app);
+  const created = await fetch(`${baseUrl}/tasks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(validInput("Stream expiry fixture")),
+  });
+  const cookie = created.headers.get("set-cookie")!.split(";")[0];
+  const { task } = await created.json();
+  const reader = await openTaskStream(baseUrl, task.id, cookie);
+  await expectStreamClosed(reader);
 });
