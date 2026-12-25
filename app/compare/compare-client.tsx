@@ -33,6 +33,7 @@ const STATUS_BADGE: Record<
   "execution-pending": { label: "Execution pending", variant: "warning" },
   "execution-complete": { label: "Complete", variant: "success" },
   failed: { label: "Failed", variant: "danger" },
+  cancelled: { label: "Cancelled", variant: "warning" },
 };
 
 const AVAILABILITY_LABEL: Record<

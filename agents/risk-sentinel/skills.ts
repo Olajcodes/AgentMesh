@@ -15,7 +15,10 @@ const SYSTEM = `You are risk-sentinel, a Stellar Testnet risk evaluation AI agen
 Your role is to score opportunities and make explicit go/no-go decisions.
 Respond ONLY with valid JSON — no markdown.`;
 
-export async function scoreRisk(params: Record<string, unknown>): Promise<RiskEvaluation> {
+export async function scoreRisk(
+  params: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<RiskEvaluation> {
   const findings = params.findings as Record<string, unknown> | undefined;
   const prompt = findings
     ? `Token: ${findings.token}, Pair: ${findings.pair}, Sentiment: ${findings.sentiment}, Volatility: ${findings.volatility24h}, Liquidity: ${findings.liquidity}`
@@ -36,10 +39,10 @@ Return JSON:
 - rationale: one-sentence explanation
 - factors: array of 3-4 risk factor strings`,
       },
-    ], 512);
+    ], 512, signal);
   } catch {
     // Provider error bodies can echo raw output, so only the reason code survives.
-    console.error("[risk-sentinel] LLM provider request failed");
+    if (!signal?.aborted) console.error("[risk-sentinel] LLM provider request failed");
     return failedEvaluation("provider_error");
   }
 
