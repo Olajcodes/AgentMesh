@@ -166,11 +166,14 @@ test("the HTTP lifecycle streams approval and returns its deterministic receipt"
     events.map((event) => event.type),
     [
       "task.submitted",
+      "policy.applied",
       "discovery.completed",
       "skill.invoked",
       "skill.responded",
+      "usage.recorded",
       "skill.invoked",
       "skill.responded",
+      "usage.recorded",
       "stellar.authorized",
       "execution.requested",
       "execution.confirmed",
@@ -184,6 +187,51 @@ test("the HTTP lifecycle streams approval and returns its deterministic receipt"
     headers: { Cookie: cookie },
   });
   assert.deepEqual(await retrievedReceipt.json(), { execution: finalTask.execution });
+});
+
+test("dropped first response without its cookie rejects the keyed retry and launches once", async (t) => {
+  let settlements = 0;
+  const app = createApp({
+    requireProviderCredentials: false,
+    providers: {
+      discoverAgents: async () => agents,
+      analyzeToken: async () => ({ sentiment: "neutral" }),
+      scoreRisk: async () => ({
+        risk_score: 8,
+        decision: "approved",
+        rationale: "Approved fixture",
+        factors: ["fixture"],
+        threshold: 6,
+      }),
+    },
+    settle: async () => {
+      settlements++;
+      return receipt;
+    },
+  });
+  const { baseUrl } = await startServer(t, app);
+  const key = "dropped-first-response";
+  const send = (headers: Record<string, string>) =>
+    fetch(`${baseUrl}/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key, ...headers },
+      body: JSON.stringify(validInput("Dropped first response fixture")),
+    });
+
+  const first = await send({});
+  assert.equal(first.status, 201);
+  // The test saves the cookie to observe the task, but the retry below omits it,
+  // as if Set-Cookie never reached the client.
+  const cookie = first.headers.get("set-cookie")!.split(";")[0];
+  const { task } = await first.json();
+
+  const retry = await send({});
+  assert.equal(retry.status, 409);
+  assert.equal((await retry.json()).code, "idempotency_conflict");
+
+  const finalTask = await waitForTask(baseUrl, task.id, cookie);
+  assert.equal(finalTask.task.status, "execution-complete");
+  assert.equal(settlements, 1);
 });
 
 test("risk rejection completes without calling settlement or returning a receipt", async (t) => {
@@ -377,7 +425,11 @@ test("task ownership isolates list, detail, stream and receipt; expiry and revoc
   );
   assert.deepEqual(
     await fetch(`${baseUrl}/tasks`, { headers: { Cookie: ownerA.cookie } }).then((r) => r.json()),
-    { tasks: [], queue: { active: 0, waiting: 0 } }
+    {
+      tasks: [],
+      page: { limit: 20, hasMore: false, nextCursor: null, total: 0 },
+      queue: { active: 0, waiting: 0 },
+    }
   );
 });
 

@@ -22,6 +22,8 @@ type CreateTaskOptions = {
   isConfigured: () => boolean;
   canAccept?: () => boolean;
   launch: (task: Task) => void;
+  /** Secret returned only to the submitter; needed to cancel the task. */
+  cancelTokenFor?: (taskId: string) => string;
   /** Session that already owns the request, if any; never creates one. */
   ownerKey?: (req: Request) => string | undefined;
   /** Session for a task that passes admission checks; may create one. */
@@ -45,10 +47,15 @@ export function createTaskHandler({
   isConfigured,
   canAccept,
   launch,
+  cancelTokenFor,
   ownerKey,
   ownerFor,
 }: CreateTaskOptions): RequestHandler {
   const reservations = new Map<string, Reservation>();
+  // The key is bound to the session that first used it, so a retry without the
+  // original session cookie cannot create another task or launch a payment.
+  const reservationOwners = new Map<string, string>();
+  const hasSessions = Boolean(ownerKey || ownerFor);
 
   // Keep this handler synchronous. An await between the reservation lookup and
   // the reservation itself would let concurrent retries launch twice.
@@ -70,20 +77,39 @@ export function createTaskHandler({
     const input = parsed.data;
     const payload = fingerprint(input);
     const reservationKey = (owner: string) => `${owner}\u0000${key}`;
-    const existingOwner = ownerKey?.(req) ?? "";
+    const existingOwner = hasSessions ? ownerKey?.(req) : "";
 
-    const reservation =
-      key === undefined ? undefined : reservations.get(reservationKey(existingOwner));
-    if (reservation) {
-      if (reservation.fingerprint !== payload) {
-        res.status(409).json({
-          error: "This Idempotency-Key was already used for a different task. Use a new key.",
-          code: "idempotency_conflict",
-        });
-        return;
+    if (key !== undefined) {
+      const reservedOwner = reservationOwners.get(key);
+      if (reservedOwner !== undefined) {
+        if (
+          hasSessions &&
+          (existingOwner === undefined || reservedOwner !== existingOwner)
+        ) {
+          // The key is already bound to another session (for example a lost
+          // first response before Set-Cookie arrived). Reject without launching.
+          res.status(409).json({
+            error: "This Idempotency-Key was already used. Use a new key.",
+            code: "idempotency_conflict",
+          });
+          return;
+        }
+        const reservation = reservations.get(reservationKey(existingOwner ?? ""));
+        if (reservation) {
+          if (reservation.fingerprint !== payload) {
+            res.status(409).json({
+              error: "This Idempotency-Key was already used for a different task. Use a new key.",
+              code: "idempotency_conflict",
+            });
+            return;
+          }
+          res.status(200).json({
+            task: reservation.task,
+            cancelToken: cancelTokenFor?.(reservation.task.id),
+          });
+          return;
+        }
       }
-      res.status(200).json({ task: reservation.task });
-      return;
     }
 
     if (canAccept && !canAccept()) {
@@ -128,9 +154,10 @@ export function createTaskHandler({
     });
     if (key !== undefined) {
       reservations.set(reservationKey(owner), { task, fingerprint: payload });
+      reservationOwners.set(key, owner);
     }
 
-    res.status(201).json({ task });
+    res.status(201).json({ task, cancelToken: cancelTokenFor?.(id) });
     launch(task);
   };
 }
